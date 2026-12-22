@@ -37,6 +37,10 @@ run = "python scripts/docs_check.py"
 description = "compileall + catalog shape + facies-proportion assertion"
 run = "python scripts/check.py"
 
+[tasks.test]
+description = "Run property-based and invariant tests"
+run = "pytest -q"
+
 [tasks.all]
 description = "Run the whole pipeline"
 run = [
@@ -48,4 +52,5 @@ run = [
   { task = "gifs" },
   { task = "docs" },
   { task = "check" },
+  { task = "test" },
 ]

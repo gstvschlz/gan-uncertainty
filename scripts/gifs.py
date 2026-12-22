@@ -1,314 +1,172 @@
-"""Generate the four docs/*.gif animations (`mise run gifs`).
-
-One two-tone facies colormap everywhere (sand = 1 white, mud = 0 black) on an opaque light
-background, so the GIFs read the same on light and dark pages. Sizes stay small:
-fixed 27-colour palette, no dithering, ~30-40 frames.
-
-  ti-latent-walk       slerp through the generator latent space, reference TI alongside
-  ti-catalog           flipbook of catalog TIs with their sand proportion
-  training-progression fixed latent grids at each evaluation step (outputs/progress)
-  realizations         baseline vs GAN-catalog realizations with running proportion histograms
-
-Inputs come from `mise run train | sample | snesim`; the walk re-runs the generator.
-"""
+"""Generate docs/*.gif animations (`mise run gifs`) directly in P-mode (16-colour palette)."""
 
 import argparse
-import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import sys
 
-import cv2
 import matplotlib
 import numpy as np
-import torch
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "src" / "generative_model"))
-from sampling import generate, latents, load_generator  # noqa: E402
-
-SAND, MUD = (255, 255, 255), (0, 0, 0)  # sand white, mud black, as in the figures
-BG, INK, GRAY = (250, 250, 247), (30, 30, 30), (120, 120, 128)
-T, PAD, ROW, HIST_H = 200, 10, 18, 56  # panel size, margin, text row, histogram height
-FONT = ImageFont.truetype(
-    str(Path(matplotlib.get_data_path()) / "fonts/ttf/DejaVuSans.ttf"), 12
-)
+SAND, MUD, BG, INK, GRAY = (255, 255, 255), (0, 0, 0), (250, 250, 247), (30, 30, 30), (120, 120, 128)
+T, PAD, ROW, HIST_H = 200, 10, 18, 56
+FONT = ImageFont.truetype(str(Path(matplotlib.get_data_path()) / "fonts/ttf/DejaVuSans.ttf"), 12)
 REFERENCE = ROOT / "src/snesim/data/strebelle.png"
-
-
-def _palette() -> Image.Image:
-    """Fixed palette: facies colours, background, gray, and an ink-to-background ramp for text."""
-    ramp = [
-        tuple(int(a + (b - a) * k / 12) for a, b in zip(INK, BG)) for k in range(13)
-    ]
-    colors = [SAND, MUD, BG, INK, GRAY, *ramp[1:-1]]
-    pal = Image.new("P", (1, 1))
-    pal.putpalette([v for c in colors for v in c])
-    return pal
-
-
-PALETTE = _palette()
-
+_RAMP = [tuple(int(a + (b - a) * k / 12) for a, b in zip(INK, BG)) for k in range(13)]
+PALETTE = [v for c in (SAND, MUD, BG, INK, GRAY, *_RAMP[1:-1]) for v in c]
+_K = np.rint((1.0 - np.arange(256) / 255.0) * 12).astype(np.uint8)
+TEXT_LUT = np.where(_K == 0, 3, np.where(_K == 12, 2, 4 + _K)).astype(np.uint8)
 
 def save(frames: list[Image.Image], path: Path, durations: list[int]) -> None:
-    """Quantize to the fixed palette (no dithering) and write an endlessly looping GIF."""
-    q = [f.quantize(palette=PALETTE, dither=Image.Dither.NONE) for f in frames]
     path.parent.mkdir(parents=True, exist_ok=True)
-    q[0].save(
-        path,
-        save_all=True,
-        append_images=q[1:],
-        duration=durations,
-        loop=0,
-        optimize=True,
-    )
-    print(
-        f"{path.name}: {len(q)} frames, {q[0].size[0]}x{q[0].size[1]}, {path.stat().st_size/1e3:.0f} kB"
-    )
-
+    frames[0].save(path, save_all=True, append_images=frames[1:], duration=durations, loop=0, optimize=True)
+    print(f"{path.name}: {len(frames)} frames, {frames[0].size[0]}x{frames[0].size[1]}, {path.stat().st_size / 1e3:.0f} kB")
 
 def timing(n: int, step: int, hold: int) -> list[int]:
-    """Frame durations in ms, last frame held longer."""
-    return [step] * (n - 1) + [hold]
+    return [] if n <= 0 else [step] * (n - 1) + [hold]
 
+def _sample_idx(total: int, limit: int) -> np.ndarray:
+    return np.unique(np.linspace(0, total - 1, min(total, limit)).round().astype(int))
 
 def tile(a: np.ndarray, size: int) -> np.ndarray:
-    """Resize a binary grid to size x size and re-binarize."""
-    interp = cv2.INTER_AREA if size < a.shape[0] else cv2.INTER_LINEAR
-    return cv2.resize(a.astype(np.float32), (size, size), interpolation=interp) > 0.5
+    res = Image.Resampling.BOX if size < a.shape[0] else Image.Resampling.BILINEAR
+    return np.asarray(Image.fromarray(a.astype(np.uint8) * 255).resize((size, size), res)) > 127
 
+def paint(arr: np.ndarray, xy: tuple[int, int], a: np.ndarray) -> None:
+    x, y, (sh, sw) = xy[0], xy[1], a.shape
+    if a.dtype == np.bool_:
+        arr[y - 1 : y + sh + 1, x - 1 : x + sw + 1] = 4
+        arr[y : y + sh, x : x + sw] = (~a).astype(np.uint8)
+    else:
+        arr[y - 1 : y - 1 + sh, x - 1 : x - 1 + sw] = a
 
-def paint(img: Image.Image, xy: tuple[int, int], a: np.ndarray) -> None:
-    img.paste(Image.fromarray(np.where(a[..., None], SAND, MUD).astype(np.uint8)), xy)
-    # Gray frame: white sand would otherwise merge with the light background
-    ImageDraw.Draw(img).rectangle(
-        [xy[0] - 1, xy[1] - 1, xy[0] + a.shape[1], xy[1] + a.shape[0]], outline=GRAY
-    )
+def hist_strip(p: np.ndarray, lo: float, hi: float, bins: int, ymax: int) -> np.ndarray:
+    arr = np.full((HIST_H + 1, T), 2, dtype=np.uint8)
+    if ymax > 0:
+        for j, c in enumerate(np.histogram(p, bins=bins, range=(lo, hi))[0]):
+            x0, x1 = round(j * T / bins), max(round(j * T / bins), round((j + 1) * T / bins) - 2)
+            arr[HIST_H - round(c / ymax * HIST_H) : HIST_H + 1, x0 : x1 + 1] = 4
+    arr[HIST_H, :] = 3
+    return arr
 
-
-def text(
-    d: ImageDraw.ImageDraw, xy: tuple[int, int], s: str, anchor: str = "mt"
-) -> None:
-    d.text(xy, s, font=FONT, fill=INK, anchor=anchor)
-
-
-def legend(d: ImageDraw.ImageDraw, y: int, w: int, label: str) -> None:
-    """Bottom row: colour key on the left, frame position on the right."""
-    x = PAD
-    for color, name in ((SAND, "sand"), (MUD, "mud")):
-        d.rectangle([x, y + 3, x + 9, y + 12], fill=color, outline=GRAY)
-        text(d, (x + 14, y + 1), name, "lt")
-        x += 60
-    text(d, (w - PAD, y + 1), label, "rt")
-
-
-def pair_frame(
-    panels: list[np.ndarray],
-    heads: list[str],
-    foots: list[str],
-    label: str,
-    hists: list[Image.Image] | None = None,
-    stats: list[str] | None = None,
-) -> Image.Image:
-    """Two square panels with a header and a footer each, optional histogram strip below."""
-    w = 2 * T + 3 * PAD
-    h = PAD + ROW + T + ROW + PAD + (HIST_H + 2 * ROW if hists else 0) + ROW
-    img = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(img)
+def pair_frame(panels, heads, foots, label, hists=None, stats=None, bounds=None) -> Image.Image:
+    sz = panels[1].shape[0]
+    w, h = 2 * sz + 3 * PAD, PAD + ROW + sz + ROW + PAD + (HIST_H + 2 * ROW if hists else 0) + ROW
+    arr, mask = np.full((h, w), 2, dtype=np.uint8), Image.new("L", (w, h), 0)
+    d = ImageDraw.Draw(mask)
+    put = lambda xy, s, a="mt": d.text(xy, s, font=FONT, fill=255, anchor=a)
     for k, (a, head, foot) in enumerate(zip(panels, heads, foots)):
-        x = PAD + k * (T + PAD)
-        text(d, (x + T // 2, PAD), head)
-        paint(img, (x, PAD + ROW), a)
-        text(d, (x + T // 2, PAD + ROW + T + 2), foot)
-        if hists:
-            img.paste(hists[k], (x, PAD + ROW + T + ROW + PAD))
-            text(d, (x + T // 2, PAD + ROW + T + ROW + PAD + HIST_H + ROW), stats[k])
-    legend(d, h - ROW - 2, w, label)
-    return img
+        x = PAD + k * (sz + PAD)
+        put((x + sz // 2, PAD), head)
+        paint(arr, (x, PAD + ROW), a)
+        put((x + sz // 2, PAD + ROW + sz + 2), foot)
+        if hists is not None and stats is not None:
+            hy = PAD + ROW + sz + ROW + PAD
+            arr[hy : hy + HIST_H + 1, x : x + sz] = hists[k]
+            put((x + sz // 2, hy + HIST_H + ROW), stats[k])
+            if bounds is not None:
+                put((x, hy + HIST_H + 2), f"{bounds[0]:.2f}", "lt")
+                put((x + sz, hy + HIST_H + 2), f"{bounds[1]:.2f}", "rt")
+                put((x + sz // 2, hy + HIST_H + 2), "sand proportion")
+    y = h - ROW - 2
+    for k, (idx, name) in enumerate(((0, "sand"), (1, "mud"))):
+        x = PAD + k * 60
+        arr[y + 3 : y + 13, x : x + 10] = 4
+        arr[y + 4 : y + 12, x + 1 : x + 9] = idx
+        put((x + 14, y + 1), name, "lt")
+    put((w - PAD, y + 1), label, "rt")
+    m = np.asarray(mask)
+    arr[m > 0] = TEXT_LUT[m[m > 0]]
+    im = Image.fromarray(arr, mode="P")
+    im.putpalette(PALETTE)
+    return im
 
+def reference(size: int = T) -> tuple[np.ndarray, float]:
+    with Image.open(REFERENCE) as im:
+        raw = np.asarray(im.convert("L")) > 127
+    return tile(raw, size), float(raw.mean())
 
-def reference() -> np.ndarray:
-    return cv2.imread(str(REFERENCE), cv2.IMREAD_GRAYSCALE) > 127
-
-
-def slerp(a: torch.Tensor, b: torch.Tensor, t: float) -> torch.Tensor:
-    om = torch.acos(torch.clamp((a / a.norm() * b / b.norm()).sum(), -1, 1))
-    return (torch.sin((1 - t) * om) * a + torch.sin(t * om) * b) / torch.sin(om)
-
+def slerp(a, b, t: float):
+    na, nb = a.norm(), b.norm()
+    om = (a / na * (b / nb)).sum().clamp(-1, 1).acos() if na > 0 and nb > 0 else None
+    if om is None or om.sin().abs() < 1e-6:
+        return (1 - t) * a + t * b
+    return (((1 - t) * om).sin() * a + (t * om).sin() * b) / om.sin()
 
 def latent_walk(a: argparse.Namespace, out: Path) -> None:
-    """Closed slerp loop through `--keys` seeded latent vectors, `--steps` frames per leg."""
+    import torch
+    sys.path.insert(0, str(ROOT / "src" / "generative_model"))
+    from sampling import generate, latents, load_generator
+
     torch.manual_seed(a.seed)
-    generator = load_generator(a.model_path)
-    keys = latents(a.keys, generator.z_ch)
+    gen = load_generator(a.model_path)
+    keys = latents(a.keys, gen.z_ch)
     legs = [(i, j / a.steps) for i in range(a.keys) for j in range(a.steps)]
-    z = torch.stack([slerp(keys[i], keys[(i + 1) % a.keys], t) for i, t in legs])
-    tis = generate(generator, z)
-    ref, p_ref = tile(reference(), T), reference().mean()
-    frames = [
-        pair_frame(
-            [tile(ti, T), ref],
-            ["generated TI", "reference TI"],
-            [f"sand {ti.mean():.3f}", f"sand {p_ref:.3f}"],
-            f"z{i + 1} to z{(i + 1) % a.keys + 1}, t {t:.2f}   step {n + 1}/{len(legs)}",
-        )
-        for n, ((i, t), ti) in enumerate(zip(legs, tis))
-    ]
+    tis = generate(gen, torch.stack([slerp(keys[i], keys[(i + 1) % a.keys], t) for i, t in legs]))
+    ref, p_ref = reference(T)
+    frames = [pair_frame([tile(ti, T), ref], ["generated TI", "reference TI"], [f"sand {ti.mean():.3f}", f"sand {p_ref:.3f}"],
+                         f"z{i + 1} to z{(i + 1) % a.keys + 1}, t {t:.2f}   step {n + 1}/{len(legs)}")
+              for n, ((i, t), ti) in enumerate(zip(legs, tis))]
     save(frames, out / "ti-latent-walk.gif", timing(len(frames), 90, 90))
 
-
 def catalog(a: argparse.Namespace, out: Path) -> None:
-    """Flipbook of `--frames` catalog TIs, evenly spaced through outputs/catalog.npy."""
-    cat = np.load(ROOT / "outputs/catalog.npy").astype(bool)
-    idx = np.linspace(0, len(cat) - 1, a.frames).round().astype(int)
-    ref, p_ref = tile(reference(), T), reference().mean()
-    frames = [
-        pair_frame(
-            [tile(cat[i], T), ref],
-            ["catalog TI", "reference TI"],
-            [f"sand {cat[i].mean():.3f}", f"sand {p_ref:.3f}"],
-            f"TI {i + 1}/{len(cat)}",
-        )
-        for i in idx
-    ]
+    cat, (ref, p_ref) = np.load(ROOT / "outputs/catalog.npy").astype(bool), reference(T)
+    frames = [pair_frame([tile(cat[i], T), ref], ["catalog TI", "reference TI"], [f"sand {cat[i].mean():.3f}", f"sand {p_ref:.3f}"], f"TI {i + 1}/{len(cat)}")
+              for i in _sample_idx(len(cat), a.frames)]
     save(frames, out / "ti-catalog.gif", timing(len(frames), 150, 1500))
 
-
 def training(a: argparse.Namespace, out: Path) -> None:
-    """Same 4 tiles (fixed latent grids) from each outputs/progress/Step N.jpg."""
-    files = sorted(
-        (ROOT / "outputs/progress").glob("Step *.jpg"),
-        key=lambda p: int(p.stem.split()[1]),
-    )
-    files = [
-        files[i]
-        for i in np.unique(
-            np.linspace(0, len(files) - 1, min(len(files), a.frames))
-            .round()
-            .astype(int)
-        )
-    ]
-    picks = np.sort(np.random.default_rng(a.seed).choice(100, 4, replace=False))
-    size, gap = 128, 4  # tile size and gap of the 2x2 block
-    block = 2 * size + gap
-    w, h = 2 * block + 3 * PAD, PAD + ROW + block + ROW + PAD + ROW
-    ref, p_ref = tile(reference(), block), reference().mean()
+    progress = ROOT / "outputs/progress"
+    files = sorted(progress.glob("Step *.jpg"), key=lambda p: int(p.stem.split()[1]))
+    if not files:
+        raise FileNotFoundError(f"No 'Step *.jpg' files found in {progress}")
+    picks, size, gap, block = np.sort(np.random.default_rng(a.seed).choice(100, 4, replace=False)), 128, 4, 260
+    ref, p_ref = reference(block)
     frames = []
-    for f in files:
-        grid = (
-            cv2.imread(str(f), cv2.IMREAD_GRAYSCALE) > 127
-        )  # torchvision grid: 10x10, 2 px pad
-        pitch = (grid.shape[0] - 2) // 10
-        img = Image.new("RGB", (w, h), BG)
-        d = ImageDraw.Draw(img)
-        sand = []
+    for f in (files[i] for i in _sample_idx(len(files), a.frames)):
+        with Image.open(f) as im:
+            grid = np.asarray(im.convert("L")) > 127
+        pitch, mosaic, sand = (grid.shape[0] - 2) // 10, np.full((block + 2, block + 2), 2, dtype=np.uint8), []
         for k, p in enumerate(picks):
             r, c = divmod(int(p), 10)
             t = grid[2 + r * pitch : pitch * (r + 1), 2 + c * pitch : pitch * (c + 1)]
             sand.append(t.mean())
-            paint(
-                img,
-                (PAD + (k % 2) * (size + gap), PAD + ROW + (k // 2) * (size + gap)),
-                tile(t, size),
-            )
-        paint(img, (2 * PAD + block, PAD + ROW), ref)
-        text(d, (PAD + block // 2, PAD), "generator, fixed latents")
-        text(d, (2 * PAD + block + block // 2, PAD), "reference TI")
-        text(
-            d,
-            (PAD + block // 2, PAD + ROW + block + 2),
-            f"sand {np.mean(sand):.3f} (mean of 4)",
-        )
-        text(
-            d,
-            (2 * PAD + block + block // 2, PAD + ROW + block + 2),
-            f"sand {p_ref:.3f}",
-        )
-        legend(d, h - ROW - 2, w, f"step {f.stem.split()[1]}")
-        frames.append(img)
-    save(
-        frames,
-        out / "training-progression.gif",
-        timing(len(frames), 600 if len(frames) <= 10 else 120, 1500),
-    )
-
-
-def hist_strip(
-    p: np.ndarray, lo: float, hi: float, bins: int, ymax: int
-) -> Image.Image:
-    """Histogram of the sand proportions of the realizations so far."""
-    img = Image.new("RGB", (T, HIST_H + 1), BG)
-    d = ImageDraw.Draw(img)
-    counts, _ = np.histogram(p, bins=bins, range=(lo, hi))
-    for j, c in enumerate(counts):
-        x0, x1 = round(j * T / bins), round((j + 1) * T / bins) - 2
-        d.rectangle([x0, HIST_H - round(c / ymax * HIST_H), x1, HIST_H], fill=GRAY)
-    d.line([0, HIST_H, T, HIST_H], fill=INK)
-    return img
-
+            paint(mosaic, (1 + (k % 2) * (size + gap), 1 + (k // 2) * (size + gap)), tile(t, size))
+        frames.append(pair_frame([mosaic, ref], ["generator, fixed latents", "reference TI"], [f"sand {np.mean(sand):.3f} (mean of 4)", f"sand {p_ref:.3f}"], f"step {f.stem.split()[1]}"))
+    save(frames, out / "training-progression.gif", timing(len(frames), 600 if len(frames) <= 10 else 120, 1500))
 
 def realizations(a: argparse.Namespace, out: Path) -> None:
-    """Realization i of each workflow side by side; histograms accumulate all realizations up to i."""
-    base = np.load(ROOT / "outputs/snesim/snesim.npy") > 0.5
-    prop = np.load(ROOT / "outputs/gan/gan.npy") > 0.5
-    n = len(base)
-    pb, pp = base.mean((1, 2)), prop.mean((1, 2))
-    lo = np.floor(min(pb.min(), pp.min()) * 50) / 50
-    hi = np.ceil(max(pb.max(), pp.max()) * 50) / 50
-    bins = 16
-    ymax = max(np.histogram(p, bins=bins, range=(lo, hi))[0].max() for p in (pb, pp))
-    frames = []
-    for i in np.linspace(0, n - 1, a.frames).round().astype(int):
-        hists = [hist_strip(p[: i + 1], lo, hi, bins, ymax) for p in (pb, pp)]
-        stats = [
-            f"n={i + 1}  std {p[: i + 1].std():.3f}" if i else "n=1" for p in (pb, pp)
-        ]
-        img = pair_frame(
-            [tile(base[i], T), tile(prop[i], T)],
-            ["single TI (traditional)", "GAN catalog (proposed)"],
-            [f"sand {pb[i]:.3f}", f"sand {pp[i]:.3f}"],
-            f"realization {i + 1}/{n}",
-            hists,
-            stats,
-        )
-        d = ImageDraw.Draw(img)
-        y = PAD + ROW + T + ROW + PAD + HIST_H + 2
-        for k in range(2):
-            x = PAD + k * (T + PAD)
-            text(d, (x, y), f"{lo:.2f}", "lt")
-            text(d, (x + T, y), f"{hi:.2f}", "rt")
-            text(d, (x + T // 2, y), "sand proportion")
-        frames.append(img)
+    base, prop = np.load(ROOT / "outputs/snesim/snesim.npy") > 0.5, np.load(ROOT / "outputs/gan/gan.npy") > 0.5
+    n = min(len(base), len(prop))
+    pb, pp = base[:n].mean((1, 2)), prop[:n].mean((1, 2))
+    lo, hi = float(np.floor(min(pb.min(), pp.min()) * 50) / 50), float(np.ceil(max(pb.max(), pp.max()) * 50) / 50)
+    hi = lo + 0.02 if lo == hi else hi
+    ymax = max(int(np.histogram(p, bins=16, range=(lo, hi))[0].max()) for p in (pb, pp))
+    frames = [pair_frame([tile(base[i], T), tile(prop[i], T)], ["single TI (traditional)", "GAN catalog (proposed)"],
+                         [f"sand {pb[i]:.3f}", f"sand {pp[i]:.3f}"], f"realization {i + 1}/{n}",
+                         [hist_strip(p[: i + 1], lo, hi, 16, ymax) for p in (pb, pp)],
+                         [f"n={i + 1}  std {p[: i + 1].std():.3f}" if i else "n=1" for p in (pb, pp)], (lo, hi))
+              for i in _sample_idx(n, a.frames)]
     save(frames, out / "realizations.gif", timing(len(frames), 120, 2000))
-    print(
-        f"over {n} realizations: sand mean {pb.mean():.3f} / {pp.mean():.3f}, "
-        f"std {pb.std():.4f} (single TI) / {pp.std():.4f} (GAN catalog)"
-    )
+    print(f"over {n} realizations: sand mean {pb.mean():.3f} / {pp.mean():.3f}, std {pb.std():.4f} (single TI) / {pp.std():.4f} (GAN catalog)")
 
-
-GIFS = {
-    "ti-latent-walk": latent_walk,
-    "ti-catalog": catalog,
-    "training-progression": training,
-    "realizations": realizations,
-}
+GIFS = {"ti-latent-walk": latent_walk, "ti-catalog": catalog, "training-progression": training, "realizations": realizations}
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Generate docs/*.gif")
-    p.add_argument(
-        "names",
-        nargs="*",
-        choices=[*GIFS, []],
-        metavar="name",
-        help="GIFs to build (default: all)",
-    )
-    p.add_argument("--seed", type=int, default=69096)
-    p.add_argument("--out", type=Path, default=ROOT / "docs")
-    p.add_argument("--model_path", default=str(ROOT / "checkpoints/generator.ckpt"))
-    p.add_argument("--keys", type=int, default=5, help="latent walk: key vectors")
-    p.add_argument("--steps", type=int, default=8, help="latent walk: frames per leg")
-    p.add_argument(
-        "--frames", type=int, default=30, help="max frames for the other GIFs"
-    )
+    p.add_argument("names", nargs="*", choices=[*GIFS, []], metavar="name", help="GIFs to build (default: all)")
+    for flag, kw in [("--seed", dict(type=int, default=69096)), ("--out", dict(type=Path, default=ROOT / "docs")),
+                     ("--model_path", dict(default=str(ROOT / "checkpoints/generator.ckpt"))), ("--keys", dict(type=int, default=5)),
+                     ("--steps", dict(type=int, default=8)), ("--frames", dict(type=int, default=30))]:
+        p.add_argument(flag, **kw)
     args = p.parse_args()
-    for name in args.names or GIFS:
-        GIFS[name](args, args.out)
+    targets = args.names or list(GIFS)
+    bg = [n for n in targets if n != "ti-latent-walk"]
+    with ThreadPoolExecutor(max_workers=max(1, len(bg))) as pool:
+        futs = [pool.submit(GIFS[n], args, args.out) for n in bg]
+        if "ti-latent-walk" in targets:
+            latent_walk(args, args.out)
+        for fut in futs:
+            fut.result()

@@ -1,175 +1,129 @@
-"""Train the WGAN-GP on random native-scale crops of the reference TI (`mise run train`).
+"""Train the WGAN-GP on random native-scale crops of the reference TI (`mise run train`)."""
 
-Speed: the TI lives on the GPU and batches are cropped there (no image files, no data
-loader); bf16 autocast and TF32; a small fully convolutional pair. Quality: the critic
-sees DiffAugment-ed inputs, the sampled generator is an EMA of the trained weights, and
-the kept checkpoint is the one whose 250x250 samples best match the reference's sand
-proportion and indicator variograms.
-"""
-
-import argparse
-import copy
-import pathlib
-import time
-
-import cv2
-import numpy as np
-import tensorboardX
-import torch
+import argparse, copy, pathlib, time
+import numpy as np, tensorboardX, torch, torchvision, yaml
 import torch.nn.functional as F
-import torchvision
-import yaml
+from PIL import Image
 from torch.autograd import grad
-
 from arch.models import SCALE, CriticModel, GeneratorModel
 from sampling import DEVICE, generate, latents, variogram
 
 CONFIG_FILE = pathlib.Path(__file__).with_name("parameters.yaml")
 
-
 def load_ti(path: str) -> torch.Tensor:
-    """Binary TI as a float tensor in {-1, 1} (sand = 1), on the training device."""
-    ti = cv2.imread(path, cv2.IMREAD_GRAYSCALE) > 127
-    return torch.tensor(ti, dtype=torch.float32, device=DEVICE) * 2 - 1
+    with Image.open(path) as img:
+        return torch.tensor(np.asarray(img.convert("L")) > 127, dtype=torch.float32, device=DEVICE) * 2 - 1
 
+def crops(ti: torch.Tensor, n: int, size: int, k: torch.Tensor | None = None) -> torch.Tensor:
+    if not (1 <= size <= min(ti.shape)):
+        raise ValueError(f"crop size {size} invalid for TI shape {tuple(ti.shape)}")
+    dev = ti.device
+    k = torch.arange(size, device=dev) if k is None else k
+    idx = lambda m: torch.randint(0, m - size + 1, (n, 1), device=dev) + torch.where(torch.rand(n, 1, device=dev) < 0.5, size - 1 - k, k)  # noqa: E731
+    return ti[idx(ti.shape[0])[:, :, None], idx(ti.shape[1])[:, None, :]].unsqueeze(1)
 
-def crops(ti: torch.Tensor, n: int, size: int) -> torch.Tensor:
-    """n random size x size windows of the TI, each randomly mirrored in x and y."""
-    k = torch.arange(size, device=DEVICE)
-
-    def axis(length):
-        start = torch.randint(0, length - size + 1, (n, 1), device=DEVICE)
-        flip = torch.rand(n, 1, device=DEVICE) < 0.5
-        return start + torch.where(flip, size - 1 - k, k)
-
-    rows, cols = axis(ti.shape[0]), axis(ti.shape[1])
-    return ti[rows[:, :, None], cols[:, None, :]].unsqueeze(1)
-
-
-def gradient_penalty(critic, real, fake):
-    """Two-sided WGAN-GP penalty, E[(||grad D(x_hat)|| - 1)^2] on interpolates."""
-    alpha = torch.rand(real.size(0), 1, 1, 1, device=DEVICE)
-    x = (real + alpha * (fake - real)).requires_grad_(True)
+def gradient_penalty(critic, real: torch.Tensor, fake: torch.Tensor) -> torch.Tensor:
+    dev = real.device
+    x = (real + torch.rand(real.size(0), 1, 1, 1, device=dev) * (fake - real)).requires_grad_(True)
     (g,) = grad(critic(x).float().sum(), x, create_graph=True)
-    return ((g.flatten(1).norm(dim=1) - 1) ** 2).mean()
+    return (((g.flatten(1).pow(2).sum(1) + 1e-12).sqrt() - 1) ** 2).mean()
 
-
-def diff_augment(x: torch.Tensor) -> torch.Tensor:
-    """DiffAugment (Zhao et al. 2020), applied to every critic input, real and fake:
-    random translation by up to 1/8 of the side (zero fill) and a random cutout of half
-    the side. With one training image the critic otherwise memorises the real crops."""
-    n, _, size, _ = x.shape
-    k, s, c = torch.arange(size, device=DEVICE), size // 8, size // 2
-    xp = F.pad(x, (s, s, s, s))
-    rows = torch.randint(0, 2 * s + 1, (n, 1), device=DEVICE) + k
-    cols = torch.randint(0, 2 * s + 1, (n, 1), device=DEVICE) + k
-    x = xp[torch.arange(n, device=DEVICE)[:, None, None], 0, rows[:, :, None], cols[:, None, :]]
-    cy, cx = torch.randint(0, size - c + 1, (2, n, 1), device=DEVICE)
-    cut = ((k >= cy) & (k < cy + c))[:, :, None] & ((k >= cx) & (k < cx + c))[:, None, :]
-    return (x * ~cut).unsqueeze(1)
-
+def diff_augment(x: torch.Tensor, k_h=None, k_w=None, idx_n=None) -> torch.Tensor:
+    dev, (n, _, h, w) = x.device, x.shape
+    sh, sw, ch, cw = h // 8, w // 8, h // 2, w // 2
+    kh = torch.arange(h, device=dev) if k_h is None else k_h
+    kw = torch.arange(w, device=dev) if k_w is None else k_w
+    idx = torch.arange(n, device=dev) if idx_n is None else idx_n
+    rows, cols = torch.randint(0, 2 * sh + 1, (n, 1), device=dev) + kh, torch.randint(0, 2 * sw + 1, (n, 1), device=dev) + kw
+    x = F.pad(x, (sw, sw, sh, sh))[idx[:, None, None], :, rows[:, :, None], cols[:, None, :]].movedim(-1, 1)
+    cy, cx = torch.randint(0, h - ch + 1, (n, 1), device=dev), torch.randint(0, w - cw + 1, (n, 1), device=dev)
+    cut = ((kh >= cy) & (kh < cy + ch))[:, None, :, None] & ((kw >= cx) & (kw < cx + cw))[:, None, None, :]
+    return x * ~cut
 
 @torch.no_grad()
-def ema_update(ema, model, decay):
-    for e, p in zip(ema.parameters(), model.parameters()):
-        e.lerp_(p, 1 - decay)
-    for e, b in zip(ema.buffers(), model.buffers()):
-        e.copy_(b)
-
+def ema_update(ema, model, decay: float) -> None:
+    if ep := list(ema.parameters()): torch._foreach_lerp_(ep, list(model.parameters()), 1 - decay)
+    if eb := list(ema.buffers()): torch._foreach_copy_(eb, list(model.buffers()))
 
 def score(generator, ref: np.ndarray, ref_vario: np.ndarray, n: int = 32) -> float:
-    """Distance of n generated 250x250 TIs to the reference: relative error of the sand
-    proportion plus mean relative error of the x/y indicator variograms (lags 1..50)."""
-    tis = generate(generator, latents(n, generator.z_ch))
-    p, p_ref = tis.mean(), ref.mean()
-    return float(abs(p - p_ref) / p_ref + np.abs(variogram(tis) - ref_vario).mean() / ref_vario.mean())
-
+    p_ref, v_ref = float(ref.mean()), float(ref_vario.mean())
+    if p_ref <= 0 or v_ref <= 0:
+        raise ValueError("reference sand proportion and variogram mean must be positive")
+    tis = generate(generator, latents(n, generator.z_ch), as_tensor=True)
+    return float(abs(tis.float().mean().item() - p_ref) / p_ref + np.abs(variogram(tis) - ref_vario).mean() / v_ref)
 
 def train(args: dict) -> None:
+    crop, bs = args["crop"], args["batch_size"]
+    if crop % SCALE != 0 or args["n_critic"] < 1:
+        raise ValueError(f"require crop % {SCALE} == 0 and n_critic >= 1")
     ckpt_dir, progress_dir = pathlib.Path(args["checkpoint"]), pathlib.Path(args["sample_images"])
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    progress_dir.mkdir(parents=True, exist_ok=True)
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    for d in (ckpt_dir, progress_dir): d.mkdir(parents=True, exist_ok=True)
+    torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = torch.backends.cudnn.benchmark = True
 
     ti = load_ti(args["training_image"])
     ref = (ti > 0).cpu().numpy()
     ref_vario = variogram(ref)
 
-    G = GeneratorModel(args["latent_channels"]).to(DEVICE)
-    D = CriticModel().to(DEVICE)
+    is_cuda = DEVICE.type == "cuda"
+    mem = torch.channels_last if is_cuda else torch.contiguous_format
+    G = GeneratorModel(args["latent_channels"]).to(DEVICE, memory_format=mem)
+    D = CriticModel().to(DEVICE, memory_format=mem)
     G_ema = copy.deepcopy(G).eval().requires_grad_(False)
-    opt = dict(lr=args["learning_rate"], betas=tuple(args["betas"]))
+    opt = dict(lr=args["learning_rate"], betas=tuple(args["betas"]), fused=is_cuda)
     G_opt, D_opt = torch.optim.Adam(G.parameters(), **opt), torch.optim.Adam(D.parameters(), **opt)
 
-    writer = tensorboardX.SummaryWriter("outputs/logs/wgan-gp")
-    cells, bs = args["crop"] // SCALE, args["batch_size"]
-    z_fixed = torch.randn(100, G.z_ch, cells, cells, device=DEVICE)
-    z = lambda: torch.randn(bs, G.z_ch, cells, cells, device=DEVICE)  # noqa: E731
-    # bf16 autocast (no loss scaling needed) halves the step time; the penalty's gradient
-    # norm is taken on the fp32 input.
-    amp = lambda: torch.autocast(DEVICE.type, torch.bfloat16, enabled=DEVICE.type == "cuda")  # noqa: E731
+    writer, cells = tensorboardX.SummaryWriter("outputs/logs/wgan-gp"), crop // SCALE
+    k_crop, idx_bs = torch.arange(crop, device=DEVICE), torch.arange(bs, device=DEVICE)
+    z_fixed = torch.randn(100, G.z_ch, cells, cells, device=DEVICE).to(memory_format=mem)
+    z = lambda: torch.randn(bs, G.z_ch, cells, cells, device=DEVICE).to(memory_format=mem)  # noqa: E731
+    aug = lambda x: diff_augment(x, k_crop, k_crop, idx_bs).to(memory_format=mem)  # noqa: E731
+    amp = lambda: torch.autocast(DEVICE.type, torch.bfloat16, enabled=is_cuda)  # noqa: E731
     best, t0 = float("inf"), time.time()
 
     for step in range(1, args["steps"] + 1):
         D.requires_grad_(True)
         for _ in range(args["n_critic"]):
-            real = crops(ti, bs, args["crop"])
+            real = aug(crops(ti, bs, crop, k_crop))
             with amp():
-                with torch.no_grad():
-                    fake = diff_augment(G(z()).float())
-                real = diff_augment(real)
-                em_distance = D(real).float().mean() - D(fake).float().mean()
+                with torch.no_grad(): fake = aug(G(z()).float())
+                scores = D(torch.cat([real, fake]))
+                em_distance = scores[:bs].float().mean() - scores[bs:].float().mean()
                 gp = gradient_penalty(D, real, fake)
             D_opt.zero_grad(set_to_none=True)
             (-em_distance + args["gp_weight"] * gp).backward()
             D_opt.step()
 
         D.requires_grad_(False)
-        with amp():
-            g_loss = -D(diff_augment(G(z()).float())).float().mean()
+        with amp(): g_loss = -D(aug(G(z()).float())).float().mean()
         G_opt.zero_grad(set_to_none=True)
         g_loss.backward()
         G_opt.step()
         ema_update(G_ema, G, args["ema_decay"])
 
         if step % 50 == 0:
-            writer.add_scalar("Critic/em_dist", em_distance.item(), step)
-            writer.add_scalar("Critic/gradient_penalty", gp.item(), step)
-            writer.add_scalar("Generator/g_loss", g_loss.item(), step)
-
+            for tag, val in (("Critic/em_dist", em_distance), ("Critic/gradient_penalty", gp), ("Generator/g_loss", g_loss)):
+                writer.add_scalar(tag, val.item(), step)
         if step % args["eval_every"] == 0 or step == args["steps"]:
             s = score(G_ema, ref, ref_vario)
             writer.add_scalar("Eval/score", s, step)
-            with torch.no_grad():
-                torchvision.utils.save_image(
-                    (G_ema(z_fixed) + 1) / 2, progress_dir / f"Step {step}.jpg", nrow=10
-                )
+            with torch.inference_mode():
+                torchvision.utils.save_image((G_ema(z_fixed) + 1) / 2, progress_dir / f"Step {step}.jpg", nrow=10)
             kept = s < best
             if kept:
                 best = s
-                torch.save(
-                    {"step": step, "score": s, "z_ch": G.z_ch, "Generator": G_ema.state_dict()},
-                    ckpt_dir / "generator.ckpt",
-                )
-            print(
-                f"step {step}/{args['steps']}  W {em_distance.item():.3f}  gp {gp.item():.3f}  "
-                f"score {s:.4f}{' (kept)' if kept else ''}  {(time.time() - t0) / 60:.1f} min",
-                flush=True,
-            )
+                torch.save({"step": step, "score": s, "z_ch": G.z_ch, "Generator": G_ema.state_dict()}, ckpt_dir / "generator.ckpt")
+            print(f"step {step}/{args['steps']}  W {em_distance.item():.3f}  gp {gp.item():.3f}  score {s:.4f}{' (kept)' if kept else ''}  {(time.time() - t0) / 60:.1f} min", flush=True)
+    writer.close()
     print(f"Best score {best:.4f}: {ckpt_dir / 'generator.ckpt'}")
 
-
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train the WGAN-GP")
-    parser.add_argument("--seed", type=int, default=69096)
-    parser.add_argument("--steps", type=int, help="Overrides steps (generator updates)")
-    parser.add_argument("--eval_every", type=int, help="Overrides eval_every")
-    cli = parser.parse_args()
+    p = argparse.ArgumentParser(description="Train the WGAN-GP")
+    p.add_argument("--seed", type=int, default=69096)
+    p.add_argument("--steps", type=int, help="Overrides steps (generator updates)")
+    p.add_argument("--eval_every", type=int, help="Overrides eval_every")
+    cli = p.parse_args()
     torch.manual_seed(cli.seed)
-
     param = yaml.safe_load(CONFIG_FILE.read_text())
-    param["steps"] = cli.steps or param["steps"]
-    param["eval_every"] = cli.eval_every or param["eval_every"]
+    for k in ("steps", "eval_every"):
+        if getattr(cli, k) is not None: param[k] = getattr(cli, k)
     train(param)
